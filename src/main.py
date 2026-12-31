@@ -205,32 +205,62 @@ def _ssl_error(ex: Exception) -> bool:
 class Output:
     def __init__(self) -> None:
         self.cm = Actor.get_charging_manager()
+        self.ppe = self.cm.get_pricing_info().is_pay_per_event
         self.lock = asyncio.Lock()
         self.limit_hit = False
+        self.error = False
+        self.uncertain = 0
+        self.contact_uncertain = 0
         self.charged = Counter()
         self.pushed = 0
 
     async def push(self, row: dict[str, Any], chargeable: bool, contact: bool) -> bool:
         async with self.lock:
-            if self.limit_hit:
+            if self.limit_hit or self.error:
                 return False
             if chargeable:
                 allowed = self.cm.calculate_max_event_charge_count_within_limit(EV_AUDIT)
                 if allowed is not None and allowed < 1:
                     self.limit_hit = True
                     return False
-                await Actor.push_data(row, charged_event_name=EV_AUDIT)
-                self.charged[EV_AUDIT] += 1
-                if contact:
-                    allowed_c = self.cm.calculate_max_event_charge_count_within_limit(EV_CONTACT)
-                    if allowed_c is None or allowed_c >= 1:
-                        await Actor.charge(EV_CONTACT)
-                        self.charged[EV_CONTACT] += 1
-                    else:
-                        self.limit_hit = True
-            else:
-                await Actor.push_data(row)
+            # A failed response may follow a committed dataset write or charge.
+            # Do not retry it, emit a replacement row, or advance its monitor key.
+            try:
+                result = await Actor.push_data(row, charged_event_name=EV_AUDIT if chargeable else None)
+            except (Exception, asyncio.CancelledError) as ex:
+                self.error = True
+                self.uncertain += 1
+                Actor.log.error(f'Dataset delivery uncertain ({type(ex).__name__}); not replaying.')
+                return False
+            if chargeable:
+                self.charged[EV_AUDIT] += result.charged_count
+                if self.ppe and result.charged_count != 1:
+                    self.limit_hit = bool(result.event_charge_limit_reached)
+                    self.uncertain += 1
+                    if not self.limit_hit:
+                        self.error = True
+                    return False
+                self.limit_hit = bool(result.event_charge_limit_reached)
+            # The audit row is acknowledged even if its optional charge fails.
             self.pushed += 1
+            if chargeable and contact:
+                allowed_c = self.cm.calculate_max_event_charge_count_within_limit(EV_CONTACT)
+                if allowed_c is None or allowed_c >= 1:
+                    try:
+                        result_c = await Actor.charge(EV_CONTACT)
+                        self.charged[EV_CONTACT] += result_c.charged_count
+                        if self.ppe and result_c.charged_count != 1:
+                            self.limit_hit = bool(result_c.event_charge_limit_reached) or self.limit_hit
+                            if not self.limit_hit:
+                                self.error = True
+                                self.contact_uncertain += 1
+                        self.limit_hit |= bool(result_c.event_charge_limit_reached)
+                    except (Exception, asyncio.CancelledError) as ex:
+                        self.error = True
+                        self.contact_uncertain += 1
+                        Actor.log.error(f'Optional charge uncertain ({type(ex).__name__}); not replaying.')
+                else:
+                    self.limit_hit = True
             return True
 
 
@@ -586,7 +616,8 @@ async def main() -> None:
         await Actor.set_status_message(f'Auditing {len(uniq)} businesses...')
 
         f = Fetcher(inp.get('proxyConfiguration'), inp.get('proxyFallback', True) is not False, conc)
-        await f.init()
+        if uniq:
+            await f.init()
         out = Output()
         sem = asyncio.Semaphore(conc)
         stats = Counter()
@@ -600,7 +631,7 @@ async def main() -> None:
         async def work(ld: dict[str, Any]) -> None:
             nonlocal done
             async with sem:
-                if out.limit_hit or secs_left() <= stop_new_before:
+                if out.limit_hit or out.error or secs_left() <= stop_new_before:
                     return
                 started.add(ld['_key'])
                 budget = min(SITE_TIMEOUT_SECS, max(5.0, secs_left() - hard_stop_before))
@@ -630,7 +661,11 @@ async def main() -> None:
         tasks = [asyncio.create_task(work(ld)) for ld in uniq]
         try:
             wait_s = max(1.0, secs_left() - hard_stop_before) if timeout_at else None
-            _, pending = await asyncio.wait(tasks, timeout=wait_s)
+            completed, pending = await asyncio.wait(tasks, timeout=wait_s) if tasks else (set(), set())
+            for task in completed:
+                if not task.cancelled() and task.exception() is not None:
+                    out.error = True
+                    Actor.log.error(f'Worker failed ({type(task.exception()).__name__}); review partial output.')
             if pending:
                 time_limited = True
                 for t in pending:
@@ -638,18 +673,24 @@ async def main() -> None:
                 await asyncio.gather(*pending, return_exceptions=True)
         finally:
             await f.close()
-        if not out.limit_hit:
+        if not out.limit_hit and not out.error:
             left = [ld for ld in uniq if ld['_key'] not in finished]
             if left:
                 time_limited = True
                 Actor.log.warning(f'Run time limit: {len(left)} businesses were not audited; saving them as {ST_TIME} rows (not charged).')
-                await Actor.push_data([{
-                    'businessName': ld.get('businessName'), 'inputWebsite': ld.get('inputWebsite'), 'source': ld.get('source'),
-                    'domain': A.domain_of(A.normalize_url(ld.get('inputWebsite') or '') or '') if ld.get('inputWebsite') else None,
-                    'status': ST_TIME, 'statusDetail': 'The run reached its time limit before this business was audited. Not charged; rerun to audit it.',
-                    'auditedAt': now_iso()} for ld in left])
-                stats[ST_TIME] += len(left)
-                out.pushed += len(left)
+                try:
+                    await Actor.push_data([{
+                        'businessName': ld.get('businessName'), 'inputWebsite': ld.get('inputWebsite'), 'source': ld.get('source'),
+                        'domain': A.domain_of(A.normalize_url(ld.get('inputWebsite') or '') or '') if ld.get('inputWebsite') else None,
+                        'status': ST_TIME, 'statusDetail': 'The run reached its time limit before this business was audited. Not charged; rerun to audit it.',
+                        'auditedAt': now_iso()} for ld in left])
+                except (Exception, asyncio.CancelledError) as ex:
+                    out.error = True
+                    out.uncertain += len(left)
+                    Actor.log.error(f'Time-limit row delivery uncertain ({type(ex).__name__}); not replaying.')
+                else:
+                    stats[ST_TIME] += len(left)
+                    out.pushed += len(left)
 
         if state_store is not None:
             aud = state['audited']
@@ -662,16 +703,22 @@ async def main() -> None:
             'skippedAlreadyAudited': skipped_old, 'rowsOutput': out.pushed, 'byStatus': dict(stats), 'byGrade': dict(grades),
             'avgProblemScore': round(sum(scores) / len(scores), 1) if scores else None,
             'chargedEvents': dict(out.charged), 'httpRequests': f.requests, 'proxyFallbackRequests': f.proxy_requests,
-            'stoppedAtChargeLimit': out.limit_hit, 'stoppedAtTimeLimit': time_limited, 'concurrency': conc,
+            'stoppedAtChargeLimit': out.limit_hit, 'stoppedAtTimeLimit': time_limited,
+            'stoppedOnOutputError': out.error, 'outputUncertain': out.uncertain,
+            'contactChargeUncertain': out.contact_uncertain, 'concurrency': conc,
             'memoryMbytes': mem, 'elapsedSecs': round(time.monotonic() - t_start, 1),
         }
         await Actor.set_value('SUMMARY', summary)
-        msg = (f"Audited {out.charged[EV_AUDIT]} businesses ({stats['withSiteContact']} with owner/email found); "
+        msg = (f"Audited {sum(grades.values())} businesses ({stats['withSiteContact']} with owner/email found); "
                f"{stats['blocked']} blocked, {stats['down']} down, {stats['noWebsite']} without a website.")
         if skipped_old:
             msg += f' {skipped_old} skipped (already audited in earlier runs).'
         if out.limit_hit:
             msg += ' Stopped early: maximum charge for this run reached.'
+        if out.error:
+            msg += ' Partial output: a write, worker or charge failed. Review SUMMARY and dataset before rerunning; uncertain writes were not replayed.'
         if time_limited:
-            msg += f' Stopped early: run time limit reached, {stats[ST_TIME]} not audited (not charged, rerun with a longer timeout or more memory).'
+            msg += f' Stopped early: run time limit reached; {stats[ST_TIME]} confirmed not-audited status rows.'
+        if out.uncertain:
+            msg += f' {out.uncertain} row deliveries unconfirmed; inspect output before rerunning.'
         await Actor.set_status_message(msg[:900], is_terminal=True)
