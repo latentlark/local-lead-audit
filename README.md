@@ -159,7 +159,7 @@ One row per business. Example (shortened):
 
 `status` is one of `ok`, `noWebsite`, `down`, `httpError`, `blocked` (bot protection, not charged), `error` (not charged), `invalidInput` (a Websites line that is not a URL or domain, not charged), `skippedTimeLimit` (the run reached its time limit before this business, not charged; rerun to audit it).
 
-The run also saves a **SUMMARY** record in the key-value store: counts by status and grade, average problemScore, charged events, concurrency, memory and elapsed time.
+The run also saves a **SUMMARY** record in the key-value store: counts by status and grade, average problemScore, charged events, concurrency, memory and elapsed time. If every input is already audited or permanently closed, the run returns a zero-row summary. The output count reflects acknowledged rows, not a guarantee of total stored rows after a lost response. If `stoppedOnOutputError` or `outputUncertain` is set, inspect the dataset and run charges before rerunning. Ambiguous writes are not replayed within the run; an unconfirmed business can appear again on a subsequent run. `contactChargeUncertain` counts optional charges with uncertain outcomes. Only acknowledged audit rows advance the monitor history; serialize runs that share a monitor key.
 
 ### Speed, memory and time limits
 
